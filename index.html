@@ -1,0 +1,229 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>暗記カード生成</title>
+
+<script src="https://unpkg.com/pdf-lib/dist/pdf-lib.min.js"></script>
+<script src="https://unpkg.com/@pdf-lib/fontkit/dist/fontkit.umd.js"></script>
+<link rel="stylesheet" type="text/css" href="styles.css" />
+<link href="https://fonts.googleapis.com/css?family=M+PLUS+1p" rel="stylesheet">
+<style>
+
+</style>
+</head>
+<body>
+
+<div class="box">
+  <h2>暗記カードPDF生成（3×8）</h2>
+
+  <label>表（1行=1カード・最大24行）</label>
+  <textarea id="frontText" placeholder="1行ごとにカード内容を入力（最大30行）"></textarea>
+
+  <label>裏（行数を揃えてください）</label>
+  <textarea id="backText" placeholder="表と同じ行数にしてください"></textarea>
+  <br>
+  <button id="btn">PDF生成</button>
+</div>
+<footer style="text-align:center; margin-top:24px; font-size:0.9em; color:#555;">
+  <br><br>
+   &copy; 2026 ARIMA HIROHIKO Portfolio.
+  <br><br>
+</footer>
+
+<script>
+(async () => {
+
+  const { PDFDocument, rgb } = PDFLib;
+  const btn = document.getElementById('btn');
+
+  // ラップ関数（日本語は文字単位、英語は単語単位）
+  function wrapTextForWidth(text, font, fontSize, maxWidth) {
+    if (!text) return [''];
+    // 全角漢字かな混在の判定（簡易）
+    const hasCJK = /[^\x00-\x7F]/.test(text);
+
+    if (!hasCJK) {
+      // 英語・スペースありの処理（単語単位）
+      const words = text.split(/\s+/);
+      const lines = [];
+      let cur = '';
+      for (const w of words) {
+        const cand = cur ? (cur + ' ' + w) : w;
+        if (font.widthOfTextAtSize(cand, fontSize) <= maxWidth) {
+          cur = cand;
+        } else {
+          if (cur) lines.push(cur);
+          // 長い単語が単一で収まらない場合は単語内で切る
+          if (font.widthOfTextAtSize(w, fontSize) > maxWidth) {
+            // 単語を文字単位で切る
+            let chunk = '';
+            for (const ch of w) {
+              if (font.widthOfTextAtSize(chunk + ch, fontSize) <= maxWidth) {
+                chunk += ch;
+              } else {
+                lines.push(chunk);
+                chunk = ch;
+              }
+            }
+            if (chunk) cur = chunk;
+            else cur = '';
+          } else {
+            cur = w;
+          }
+        }
+      }
+      if (cur) lines.push(cur);
+      return lines;
+    } else {
+      // 日本語：文字単位で折り返し
+      const lines = [];
+      let cur = '';
+      for (const ch of text) {
+        const cand = cur + ch;
+        if (font.widthOfTextAtSize(cand, fontSize) <= maxWidth) {
+          cur = cand;
+        } else {
+          if (cur) lines.push(cur);
+          cur = ch;
+        }
+      }
+      if (cur) lines.push(cur);
+      return lines;
+    }
+  }
+
+  // 描画関数：与えられたセル内に中央配置して描画
+  function drawTextInCell(page, font, lines, fontSize, cellX, cellY, cellW, cellH, padding) {
+    const lineHeight = font.heightAtSize(fontSize) * 1.05; // 少し行間を確保
+    const totalHeight = lineHeight * lines.length;
+
+    // 垂直方向の開始Y（最初の行のbaseline）
+    // blockBottom = cellY + (cellH - totalHeight) / 2
+    // we draw top-to-bottom: first (top) line baseline = blockBottom + totalHeight - (lineHeight * 0.2)
+    const blockBottom = cellY + (cellH - totalHeight) / 2;
+    // baseline for top line:
+    let topBaseline = blockBottom + totalHeight - (lineHeight * 0.15); // 0.15 は見た目調整（フォントのベースライン補正）
+    // 各行を描画
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      const width = font.widthOfTextAtSize(line, fontSize);
+      const drawX = cellX + (cellW - width) / 2;
+      const drawY = topBaseline - i * lineHeight;
+      page.drawText(line, {
+        x: drawX,
+        y: drawY-12,
+        size: fontSize,
+        font: font,
+      });
+    }
+  }
+
+  // セル内に収めるための最適フォントサイズと行配列を返す
+  function fitTextToCell(text, font, maxW, maxH, padding, maxInitialSize = 24, minSize = 6) {
+    // available width/height inside padding
+    const availW = Math.max(1, maxW - padding*2);
+    const availH = Math.max(1, maxH - padding*2);
+
+    for (let size = maxInitialSize; size >= minSize; size--) {
+      const lines = wrapTextForWidth(text, font, size, availW);
+      const lineHeight = font.heightAtSize(size) * 1.05;
+      const totalH = lineHeight * lines.length;
+      // if fits vertically, accept
+      if (totalH <= availH) {
+        // also ensure each line width <= availW (wrapText should ensure this)
+        let ok = true;
+        for (const l of lines) {
+          if (font.widthOfTextAtSize(l, size) > availW + 0.001) { ok = false; break; }
+        }
+        if (ok) return { size, lines, lineHeight, totalH };
+      }
+    }
+    // 最小サイズでもはみ出す場合は強制的に切る（最後のラインを縮める）
+    const lines = wrapTextForWidth(text, font, minSize, availW);
+    return { size: minSize, lines, lineHeight: font.heightAtSize(minSize)*1.05, totalH: lines.length * font.heightAtSize(minSize)*1.05 };
+  }
+
+  btn.addEventListener('click', async () => {
+    try {
+      const frontText = document.getElementById('frontText').value.trim().split('\n').slice(0,30);
+      const backText  = document.getElementById('backText').value.trim().split('\n').slice(0,30);
+
+      if (frontText.length !== backText.length) {
+        alert('表と裏の行数を一致させてください（最大30行）。');
+        return;
+      }
+
+      // PDF 作成
+      const pdfDoc = await PDFDocument.create();
+      pdfDoc.registerFontkit(fontkit);
+
+      // 同フォルダに置いた日本語フォント（Noto Sans JP 等）を読み込んでください
+      const fontBytes = await fetch('NotoSansJP-Regular.ttf').then(r => r.arrayBuffer());
+      const font = await pdfDoc.embedFont(fontBytes);
+
+      const pageW = 595; // A4（pt）
+      const pageH = 842;
+
+      const cols = 3;
+      const rows = 8;
+      const cellW = pageW / cols;
+      const cellH = pageH / rows;
+      const padding = 24; // セル内余白（pt）
+
+      // ===== 表ページ =====
+      const frontPage = pdfDoc.addPage([pageW, pageH]);
+
+      for (let i = 0; i < frontText.length; i++) {
+        const col = i % cols;
+        const row = Math.floor(i / cols);
+        // セルの左下座標（PDFは原点が左下）
+        const x = col * cellW;
+        const y = pageH - (row + 1) * cellH;
+
+        // 枠
+        frontPage.drawRectangle({ x, y, width: cellW, height: cellH, borderColor: rgb(0,0,0), borderWidth: 0.8 });
+
+        const txt = frontText[i] || '';
+        const fit = fitTextToCell(txt, font, cellW, cellH, padding, 16, 6);
+        drawTextInCell(frontPage, font, fit.lines, fit.size, x, y, cellW, cellH, padding);
+      }
+
+      // ===== 裏ページ（左右反転）=====
+      const backPage = pdfDoc.addPage([pageW, pageH]);
+
+      for (let i = 0; i < backText.length; i++) {
+        const col = i % cols;
+        const row = Math.floor(i / cols);
+        const revCol = cols - 1 - col;
+        const x = revCol * cellW;
+        const y = pageH - (row + 1) * cellH;
+
+        backPage.drawRectangle({ x, y, width: cellW, height: cellH, borderColor: rgb(0,0,0), borderWidth: 0.8 });
+
+        const txt = backText[i] || '';
+        const fit = fitTextToCell(txt, font, cellW, cellH, padding, 16, 6);
+        drawTextInCell(backPage, font, fit.lines, fit.size, x, y, cellW, cellH, padding);
+      }
+
+      const pdfBytes = await pdfDoc.save();
+      const blob = new Blob([pdfBytes], { type: 'application/pdf' });
+      const url = URL.createObjectURL(blob);
+      const xname= Math.random().toString(32).substring(2);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `flashcards(${xname}).pdf`;
+    a.click();
+
+    } catch (err) {
+      console.error(err);
+      alert('エラーが発生しました。コンソールを確認してください。');
+    }
+  });
+
+})();
+</script>
+
+</body>
+</html>
